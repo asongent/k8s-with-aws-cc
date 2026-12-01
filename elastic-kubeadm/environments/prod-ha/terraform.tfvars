@@ -17,7 +17,7 @@ workstation_subnet_name   = "workstion-dev"
 
 workstation_instance_type   = "t3.medium"
 control_plane_instance_type = "t3.medium"
-data_plan_instance_type     = "t3.medium"
+data_plan_instance_type     = "t3.xlarge"
 
 role_name             = "service-dev-role"
 policy_name           = "service-dev-policy"

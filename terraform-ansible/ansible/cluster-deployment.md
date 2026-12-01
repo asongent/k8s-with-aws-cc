@@ -1,4 +1,4 @@
-# Self-Hosted Kubernetes on AWS with Cloud Controller Manager(CCM) Integration
+#### Deployment Guide
 
 This repository automates the end-to-end provisioning and configuration of a self-hosted Kubernetes cluster on AWS EC2 using `kubeadm`, Calico CNI, the external AWS `CCM`, and the AWS `EBS CSI Driver`.
 
@@ -10,7 +10,7 @@ It supports two distinct topologies out of the box:
 
 ## Directory Structure
 
-```text
+```bash
 ansible/
 ├── README.md                              # Project documentation (this file)
 ├── environments/                          # Environment-specific configurations & inventories
@@ -221,45 +221,8 @@ To add new worker instances to an existing cluster:
 1. Provision the new EC2 instance(s) in your data-plane subnet.
 2. Add the new host entry under `[workers]` in `environments/<env>/inventory.ini`.
 3. Run the playbook limited to the new host(s) (or re-run the full playbook safely, as all roles are idempotent):
-   ```bash
-   cd environments/dev   # or environments/prod-ha
-   ansible-playbook ../../playbooks/site.yml --limit node-05
-   ```
-
-
-
-
-
-<!-- ### Using Role Approach
-
-This playbook breaks down cleanly into 4 modular Ansible roles (common, containerd, Control-plane, and Data-plane) plus a site.yml master playbook. Splitting it this way separates host-level OS prep from runtime configuration, control plane initialization, and CNI/CSI add-ons—making it easy to add worker nodes later without re-running master tasks.
-
-1. Recommended Directory Structure
-
-Below is recommended folder ftructure. 
 
 ```bash
-ansible/
-├── site.yml
-├── group_vars/
-│   └── all.yml
-└── roles/
-    ├── common/          # OS prep, swap, kernel modules, sysctl
-    ├── containerd/      # Container runtime & systemd cgroups
-    ├── k8s-binaries/    # kubelet, kubeadm, kubectl (renamed from data-plane for clarity)
-    ├── control-plane/   # kubeadm init, Calico CNI, AWS Cloud Controller Manager
-    ├── worker-nodes/    # Fetch join token & join workers to the cluster
-    └── storage/         # AWS EBS CSI Driver & ebs-sc StorageClass
+   cd environments/dev   # or environments/prod-ha
+   ansible-playbook ../../playbooks/site.yml --limit node-05
 ```
-2.  (`site.yml`) & Variables (`group_vars/all.yml)` are Master Playbook.  `group_vars/all.yml`  holsds centralize versions and CIDRs so you don't hunt through tasks later. 
-
-3. `roles/common/tasks/main.yml` handles `hostnames`, `swap`, `kernel modules`, `sysctl parameters`, and base APT packages.
-
-4. `roles/containerd/tasks/main.yml` and `roles/containerd/handlers/main.yml` isolates the container runtime installation and systemd cgroup configuration.
-
-5. `roles/data-plane/tasks/main.yml` and `roles/data-plane/handlers/main.yml` installs kubelet, kubeadm, and kubectl on both master and worker nodes.
-
-5. `roles/control-plane/tasks/main.yml` and 5. `roles/control-plane/templates/kubeadm.yml.j2` move the kubeadm config into a clean Jinja2 template and initializes the control plane. *(Note: Your pasted snippet truncated right at - nam after downloading Calico—you can drop your Calico apply, AWS CCM, and your EBS CSI Driver + ebs-sc StorageClass tasks right at the bottom of tasks/main.yml.)*
-
-
- -->
