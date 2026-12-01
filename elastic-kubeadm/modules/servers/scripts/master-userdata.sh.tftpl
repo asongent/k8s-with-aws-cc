@@ -1,0 +1,332 @@
+#!/bin/bash
+set -Eeuo pipefail
+
+exec > >(tee -a /var/log/k8s-bootstrap.log) 2>&1
+
+cleanup_on_exit() {
+  rm -f "$${TMP_KUBECONFIG:-}"
+}
+
+trap 'rc=$?; echo "ERROR: Bootstrap failed at line $LINENO (exit $rc): $BASH_COMMAND"; exit "$rc"' ERR
+trap cleanup_on_exit EXIT
+
+export DEBIAN_FRONTEND=noninteractive
+umask 077
+
+AWSCLI_URL="https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip"
+DOCKER_REPO="https://download.docker.com/linux/ubuntu"
+K8S_REPO="https://pkgs.k8s.io/core:/stable:/${k8s_repo_version}/deb"
+CALICO_URL="https://raw.githubusercontent.com/projectcalico/calico/${calico_version}/manifests/calico.yaml"
+HELM_SCRIPT_URL="https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3"
+
+NODE_NAME="${node_name}"
+NODE_INDEX="${node_index}"
+K8S_VERSION="${k8s_version}"
+POD_SUBNET="${pod_subnet}"
+SERVICE_SUBNET="${service_subnet}"
+CONTROL_PLANE_ENDPOINT="${control_plane_endpoint}"
+S3_PATH="s3://${s3_bucket_name}/${env_name}/join-discovery.env"
+ADMIN_KUBECONFIG_S3="s3://${s3_bucket_name}/${env_name}/config.yaml"
+
+IMDS_URL="http://169.254.169.254"
+TOKEN=$(curl -fsS -X PUT "$${IMDS_URL}/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
+INSTANCE_ID=$(curl -fsS -H "X-aws-ec2-metadata-token: $TOKEN" "$${IMDS_URL}/latest/meta-data/instance-id")
+AZ=$(curl -fsS -H "X-aws-ec2-metadata-token: $TOKEN" "$${IMDS_URL}/latest/meta-data/placement/availability-zone")
+AWS_REGION=$(curl -fsS -H "X-aws-ec2-metadata-token: $TOKEN" "$${IMDS_URL}/latest/meta-data/placement/region")
+PRIVATE_IP=$(hostname -I | awk '{print $1}')
+
+if [ -z "$PRIVATE_IP" ]; then
+  echo "ERROR: Could not determine private IP"
+  exit 1
+fi
+
+hostnamectl set-hostname "$NODE_NAME"
+echo "Node: $NODE_NAME | Instance: $INSTANCE_ID | IP: $PRIVATE_IP | AZ: $AZ | Region: $AWS_REGION"
+
+if [ "$NODE_INDEX" -eq 0 ]; then
+  if [ -z "$CONTROL_PLANE_ENDPOINT" ]; then
+    CONTROL_PLANE_ENDPOINT="$PRIVATE_IP:6443"
+    echo "WARNING: No external control-plane endpoint set; using $CONTROL_PLANE_ENDPOINT"
+  fi
+elif [ -z "$CONTROL_PLANE_ENDPOINT" ]; then
+  echo "ERROR: Additional control-plane nodes require CONTROL_PLANE_ENDPOINT."
+  exit 1
+fi
+
+swapoff -a
+sed -i '/\sswap\s/ s/^/#/' /etc/fstab
+
+cat <<EOF > /etc/modules-load.d/k8s.conf
+overlay
+br_netfilter
+EOF
+modprobe overlay
+modprobe br_netfilter
+
+sysctl -w net.ipv4.ip_forward=1
+cat <<'EOF' | tee /etc/sysctl.d/99-kubernetes-cri.conf
+net.ipv4.ip_forward = 1
+EOF
+
+sysctl --system
+
+cat <<'EOF' > /etc/apt/apt.conf.d/99force-ipv4
+Acquire::ForceIPv4 "true";
+Acquire::Retries "5";
+Acquire::http::Timeout "15";
+Acquire::https::Timeout "15";
+EOF
+
+for attempt in 1 2 3 4 5 6 7; do
+  if apt-get update -y && apt-get install -y ca-certificates curl gpg jq unzip apt-transport-https; then
+    break
+  fi
+  echo "Initial apt-get failed on attempt $${attempt} (NAT GW may still be warming up), retrying in 15s..."
+  sleep 30
+done
+
+curl -fL --retry 5 --retry-all-errors --retry-delay 3 "$${AWSCLI_URL}" -o /tmp/awscliv2.zip
+unzip -q /tmp/awscliv2.zip -d /tmp
+/tmp/aws/install --update
+chmod -R a+rX /usr/local/aws-cli
+
+aws --version
+
+rm -rf /tmp/awscliv2.zip
+rm -rf /tmp/aws*
+
+install -m 0755 -d /etc/apt/keyrings
+rm -f /etc/apt/sources.list.d/docker.list /etc/apt/sources.list.d/docker.sources
+curl -fL --retry 5 --retry-all-errors "$${DOCKER_REPO}/gpg" -o /etc/apt/keyrings/docker.asc
+chmod a+r /etc/apt/keyrings/docker.asc
+UBUNTU_CODENAME=$(. /etc/os-release && echo "$VERSION_CODENAME")
+echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] $${DOCKER_REPO} $UBUNTU_CODENAME stable" > /etc/apt/sources.list.d/docker.list
+
+for attempt in 1 2 3 4 5 6 7; do
+  if apt-get update -y && apt-get install -y containerd.io; then
+    break
+  fi
+  echo "Bootstrap apt step failed on attempt $${attempt}, retrying in 10s..."
+  sleep 10
+done
+
+mkdir -p /etc/containerd
+containerd config default > /etc/containerd/config.toml
+sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml
+sed -i 's/disabled_plugins = \["cri"\]/disabled_plugins = []/' /etc/containerd/config.toml
+systemctl enable containerd
+systemctl restart containerd
+systemctl is-active --quiet containerd
+test -S /run/containerd/containerd.sock
+
+curl -fL --retry 5 --retry-all-errors "$${K8S_REPO}/Release.key" -o /etc/apt/keyrings/kubernetes-apt-keyring.asc
+chmod 0644 /etc/apt/keyrings/kubernetes-apt-keyring.asc
+echo "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.asc] $${K8S_REPO}/ /" > /etc/apt/sources.list.d/kubernetes.list
+
+for attempt in 1 2 3 4 5 6 7; do
+  if apt-get update -y && apt-get install -y cri-tools kubelet kubeadm kubectl; then
+    apt-mark hold cri-tools kubelet kubeadm kubectl
+    break
+  fi
+  echo "Kubernetes apt install failed on attempt $${attempt}, retrying in 10s..."
+  sleep 10
+done
+
+if [ "$NODE_INDEX" -eq 0 ]; then
+cat <<EOF > /tmp/kubeadm-init.yaml
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: InitConfiguration
+localAPIEndpoint:
+  advertiseAddress: "$PRIVATE_IP"
+  bindPort: 6443
+nodeRegistration:
+  name: "$NODE_NAME"
+  criSocket: "unix:///run/containerd/containerd.sock"
+  kubeletExtraArgs:
+    - name: provider-id
+      value: "aws:///$AZ/$INSTANCE_ID"
+    - name: node-ip
+      value: "$PRIVATE_IP"
+    - name: cloud-provider
+      value: external
+---
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: ClusterConfiguration
+controlPlaneEndpoint: "$CONTROL_PLANE_ENDPOINT"
+clusterName: kubernetes
+kubernetesVersion: "$K8S_VERSION"
+networking:
+  podSubnet: "$POD_SUBNET"
+  serviceSubnet: "$SERVICE_SUBNET"
+controllerManager:
+  extraArgs:
+    - name: cloud-provider
+      value: external
+---
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+cgroupDriver: systemd
+EOF
+
+  kubeadm init --config /tmp/kubeadm-init.yaml --upload-certs
+  mkdir -p /home/ubuntu/.kube
+  cp /etc/kubernetes/admin.conf /home/ubuntu/.kube/config
+  chown -R ubuntu:ubuntu /home/ubuntu/.kube
+  chmod 0600 /home/ubuntu/.kube/config
+
+  # Use a temporary kubeconfig pointing directly to master-01's private IP
+  # (avoids NLB routing to unjoined master-02/03 and matches the API server TLS cert SAN)
+  TMP_KUBECONFIG=$(mktemp)
+  cp /etc/kubernetes/admin.conf "$TMP_KUBECONFIG"
+  sed -i "s|https://.*:6443|https://$${PRIVATE_IP}:6443|g" "$TMP_KUBECONFIG"
+  export KUBECONFIG="$TMP_KUBECONFIG"
+
+  until curl -sk --max-time 3 "https://$${PRIVATE_IP}:6443/healthz" | grep -q '^ok$'; do
+    echo "Waiting for local kube-apiserver on $${PRIVATE_IP}:6443..."
+    sleep 5
+  done
+
+  curl -fL --retry 5 --retry-all-errors "$${CALICO_URL}" -o /tmp/calico.yaml
+  sed -i "s|192\.168\.0\.0/16|$POD_SUBNET|g" /tmp/calico.yaml
+  kubectl --kubeconfig="$TMP_KUBECONFIG" apply -f /tmp/calico.yaml
+
+  curl -fL --retry 5 --retry-all-errors "$${HELM_SCRIPT_URL}" -o /tmp/get-helm-3.sh
+  chmod 0755 /tmp/get-helm-3.sh
+  /tmp/get-helm-3.sh
+  chmod 0755 /usr/local/bin/helm
+
+  CCM_REPO="https://kubernetes.github.io/cloud-provider-aws"
+  CSI_REPO="https://kubernetes-sigs.github.io/aws-ebs-csi-driver"
+  helm repo add aws-cloud-controller-manager "$${CCM_REPO}"
+  helm repo add aws-ebs-csi-driver "$${CSI_REPO}"
+  helm repo update
+
+  helm upgrade --install aws-cloud-controller-manager aws-cloud-controller-manager/aws-cloud-controller-manager \
+    --kubeconfig "$TMP_KUBECONFIG" \
+    --namespace kube-system \
+    --set-json 'args=["--v=2","--cloud-provider=aws","--configure-cloud-routes=false"]' \
+    --set-json "env=[{\"name\":\"KUBERNETES_SERVICE_HOST\",\"value\":\"$${PRIVATE_IP}\"},{\"name\":\"KUBERNETES_SERVICE_PORT\",\"value\":\"6443\"}]"
+
+  kubectl --kubeconfig="$TMP_KUBECONFIG" patch daemonset aws-cloud-controller-manager -n kube-system --type='json' \
+    -p='[{"op":"add","path":"/spec/template/spec/hostNetwork","value":true},{"op":"add","path":"/spec/template/spec/dnsConfig","value":{"nameservers":["8.8.8.8","1.1.1.1"]}}]'
+
+  helm upgrade --install aws-ebs-csi-driver aws-ebs-csi-driver/aws-ebs-csi-driver \
+    --kubeconfig "$TMP_KUBECONFIG" \
+    --namespace kube-system
+
+  cat <<EOF | kubectl --kubeconfig="$TMP_KUBECONFIG" apply -f -
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: ebs-sc
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "true"
+provisioner: ebs.csi.aws.com
+volumeBindingMode: WaitForFirstConsumer
+parameters:
+  type: gp3
+reclaimPolicy: Delete
+allowVolumeExpansion: true
+EOF
+
+  cat <<INNER_EOF > /usr/local/bin/refresh-k8s-s3.sh
+#!/bin/bash
+set -Eeuo pipefail
+export KUBECONFIG=/etc/kubernetes/admin.conf
+S3_PATH="s3://${s3_bucket_name}/${env_name}/join-discovery.env"
+JOIN_CMD=\$(kubeadm token create --print-join-command | tr -d '\n' | sed -E 's/[[:space:]]+/ /g')
+CERT_KEY=\$(kubeadm init phase upload-certs --upload-certs | tail -n 1 | tr -d '[:space:]')
+API_ENDPOINT=\$(echo "\$JOIN_CMD" | awk '{print \$3}')
+BOOTSTRAP_TOKEN=\$(echo "\$JOIN_CMD" | sed -n 's/.*--token \([^ ]*\).*/\1/p')
+CA_CERT_HASH=\$(echo "\$JOIN_CMD" | sed -n 's/.*--discovery-token-ca-cert-hash \([^ ]*\).*/\1/p')
+if [ -z "\$API_ENDPOINT" ] || [ -z "\$BOOTSTRAP_TOKEN" ] || [ -z "\$CA_CERT_HASH" ] || [ -z "\$CERT_KEY" ]; then
+  echo "ERROR: Failed to generate Kubernetes join credentials"
+  exit 1
+fi
+TMP_FILE=\$(mktemp)
+trap 'rm -f "\$TMP_FILE"' EXIT
+cat <<ENV_EOF > "\$TMP_FILE"
+API_ENDPOINT=\$API_ENDPOINT
+BOOTSTRAP_TOKEN=\$BOOTSTRAP_TOKEN
+CA_CERT_HASH=\$CA_CERT_HASH
+CERT_KEY=\$CERT_KEY
+ENV_EOF
+aws s3 cp "\$TMP_FILE" "\$S3_PATH" --sse AES256 --only-show-errors
+INNER_EOF
+
+  chmod 700 /usr/local/bin/refresh-k8s-s3.sh
+  /usr/local/bin/refresh-k8s-s3.sh
+  echo "*/30 * * * * root /usr/local/bin/refresh-k8s-s3.sh" > /etc/cron.d/k8s-s3-refresh
+  chmod 0644 /etc/cron.d/k8s-s3-refresh
+  systemctl enable cron
+  systemctl restart cron
+fi
+
+if [ "$${NODE_INDEX:-0}" -ne 0 ]; then
+  LOCAL_DISCOVERY="/tmp/join-discovery.env"
+  until aws s3 cp "$S3_PATH" "$LOCAL_DISCOVERY" --only-show-errors; do
+    echo "Waiting for join credentials in S3..."
+    sleep 15
+  done
+  chmod 600 "$LOCAL_DISCOVERY"
+  # shellcheck disable=SC1090
+  source "$LOCAL_DISCOVERY"
+  : "$${API_ENDPOINT:?Missing API_ENDPOINT}"
+  : "$${BOOTSTRAP_TOKEN:?Missing BOOTSTRAP_TOKEN}"
+  : "$${CA_CERT_HASH:?Missing CA_CERT_HASH}"
+  : "$${CERT_KEY:?Missing CERT_KEY}"
+
+cat <<EOF > /tmp/kubeadm-master-join.yaml
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: JoinConfiguration
+discovery:
+  bootstrapToken:
+    apiServerEndpoint: "$API_ENDPOINT"
+    token: "$BOOTSTRAP_TOKEN"
+    caCertHashes:
+      - "$CA_CERT_HASH"
+controlPlane:
+  localAPIEndpoint:
+    advertiseAddress: "$PRIVATE_IP"
+    bindPort: 6443
+  certificateKey: "$CERT_KEY"
+nodeRegistration:
+  name: "$NODE_NAME"
+  criSocket: "unix:///run/containerd/containerd.sock"
+  kubeletExtraArgs:
+    - name: provider-id
+      value: "aws:///$AZ/$INSTANCE_ID"
+    - name: node-ip
+      value: "$PRIVATE_IP"
+    - name: cloud-provider
+      value: external
+EOF
+
+  chmod 600 /tmp/kubeadm-master-join.yaml
+  kubeadm join --config /tmp/kubeadm-master-join.yaml
+  mkdir -p /home/ubuntu/.kube
+  cp /etc/kubernetes/admin.conf /home/ubuntu/.kube/config
+  chown -R ubuntu:ubuntu /home/ubuntu/.kube
+  rm -f "$LOCAL_DISCOVERY" /tmp/kubeadm-master-join.yaml
+fi
+
+if [ -f /etc/kubernetes/admin.conf ]; then
+  TMP_KUBECONFIG=$(mktemp)
+  chmod 600 "$TMP_KUBECONFIG"
+  cp /etc/kubernetes/admin.conf "$TMP_KUBECONFIG"
+  kubectl --kubeconfig="$TMP_KUBECONFIG" config set-cluster kubernetes --server="https://$${CONTROL_PLANE_ENDPOINT}"
+  aws s3 cp "$TMP_KUBECONFIG" "$${ADMIN_KUBECONFIG_S3}" --sse AES256 --only-show-errors
+  rm -f "$TMP_KUBECONFIG"
+fi
+
+rm -f /tmp/kubeadm-init.yaml /tmp/calico.yaml /tmp/get-helm-3.sh
+echo "Kubernetes master bootstrap completed: $NODE_NAME ($PRIVATE_IP)"
+
+echo "=================================================="
+echo "Kubernetes master bootstrap completed"
+echo "Node: $NODE_NAME"
+echo "Instance: $INSTANCE_ID"
+echo "Private IP: $PRIVATE_IP"
+echo "API endpoint: $CONTROL_PLANE_ENDPOINT"
+echo "S3 discovery: $S3_PATH"
+echo "=================================================="

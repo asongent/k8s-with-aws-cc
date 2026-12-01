@@ -3,10 +3,12 @@
 .terraform.lock.hcl
 *.tfstate
 *.tfstate.*
+old-worker.sh
 crash.log
 crash.*.log
 *.tfvars.json
 override.tf
+master-userdata.sh.tftpl-old
 override.tf.json
 *_override.tf
 *_override.tf.json
