@@ -70,7 +70,7 @@ resource "aws_instance" "control_plane" {
   count                       = var.control_plane_count
   ami                         = data.aws_ami.ubuntu_2404.id
   instance_type               = var.control_plane_instance_type
-  key_name                    = var.key_pair
+  #key_name                    = var.key_pair
   subnet_id                   = var.control_plane_subnet_id
   vpc_security_group_ids      = [var.control_plane_sg_id]
   associate_public_ip_address = false
@@ -103,7 +103,7 @@ resource "aws_launch_template" "workers" {
   name_prefix   = "${var.env_name}-k8s-worker-"
   image_id      = data.aws_ami.ubuntu_2404.id
   instance_type = var.data_plan_instance_type
-  key_name      = var.key_pair
+  #key_name      = var.key_pair
   depends_on    = [aws_instance.control_plane]
 
   iam_instance_profile {
