@@ -35,7 +35,7 @@ k8s_version      = "v1.36.4"
 k8s_repo_version = "v1.36"
 min_worker_count = 1 
 max_worker_count = 10
-desired_capacity = 1
+desired_capacity = 2
 env_name         = "prod-ha"
 s3_bucket_name   = "prod-ha-202601122"
 

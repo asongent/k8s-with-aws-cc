@@ -53,19 +53,20 @@ terraform apply
 
 ### 3. Configure `kubeconfig` on Workstation / Bastion
 
-SSH into your workstation or bastion host, download the generated `kubeconfig` file from the AWS S3 bucket (via AWS CLI or the AWS Management Console), and place it at `~/.kube/config`:
+SSH into your workstation or bastion host, *Verification:* `~/.kube/config` exists 
 
 ```bash
-s3_bucket_name=prod-ha-202601122
-env_name=prod-ha
-
 ssh  -i ~/.ssh/<key_pair> ubuntu@<workstation_Public_Ip>
 mkdir -p ~/.kube
-aws s3 cp s3://$s3_bucket_name/$env_name/config.yaml  ~/.kube/config
-chmod 600 ~/.kube/config
 ```
+Run:
 
-*Verification:* `~/.kube/config` exists with permissions `600`, and `kubectl cluster-info` connects to the cluster API endpoint without authentication errors.
+```bash
+kubectl cluster-info
+Kubectl get nodes -owide
+kubectl get pod -A
+kubectl get storageClass
+```
 
 ### 4. Verify Nodes, CCM & StorageClasses
 
