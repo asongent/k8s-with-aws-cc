@@ -8,6 +8,7 @@ data "aws_ami" "ubuntu_2404" {
   }
 }
 
+
 # Workstation
 resource "aws_instance" "workstation" {
   ami                         = data.aws_ami.ubuntu_2404.id
@@ -16,38 +17,23 @@ resource "aws_instance" "workstation" {
   subnet_id                   = var.workstation_subnet_id
   vpc_security_group_ids      = [var.workstation_sg_id]
   associate_public_ip_address = true
+  iam_instance_profile        = var.work_station_instance_profile_name
 
-  user_data = <<-EOF
-              #!/bin/bash
-              set -e
-
-              # 1. Install kubectl via snap
-              apt-get update -y
-              apt install ansible-core -y
-              snap install kubectl --classic
-
-              # 2. Add kubecolor PPA/repository and install
-              apt-get update -y
-              apt-get install -y software-properties-common
-              apt-get install kubecolor -y
-
-              # 3. Add alias k=kubecolor to ubuntu and root user .bashrc
-              for USER_HOME in /home/ubuntu /root; do
-                if [ -d "$USER_HOME" ]; then
-                  echo 'alias k=kubecolor' >> "$USER_HOME/.bashrc"
-                  echo 'complete -o default -F __start_kubectl k' >> "$USER_HOME/.bashrc"
-                  chown $(stat -c '%U:%G' "$USER_HOME") "$USER_HOME/.bashrc"
-                fi
-              done
-              EOF
+  user_data = templatefile("${path.module}/scripts/workstation-userdata.sh.tftpl", {
+    s3_bucket_name = var.s3_bucket_name
+    env_name       = var.env_name
+  })
 
   user_data_replace_on_change = true
-  tags = { Name = "workstation" }
-  
+
+  tags = {
+    Name = "workstation"
+  }
   lifecycle {
-    ignore_changes = [ami, user_data]
+    ignore_changes = [ami]
+  }
 }
-}
+
 
 locals {
   master_userdata_gz_b64 = [
@@ -74,7 +60,7 @@ resource "aws_instance" "control_plane" {
   subnet_id                   = var.control_plane_subnet_id
   vpc_security_group_ids      = [var.control_plane_sg_id]
   associate_public_ip_address = false
-  iam_instance_profile        = var.instance_profile_name
+  iam_instance_profile        = var.cluster_instance_profile_name
   
 
   metadata_options {
@@ -107,7 +93,7 @@ resource "aws_launch_template" "workers" {
   depends_on    = [aws_instance.control_plane]
 
   iam_instance_profile {
-    name = var.instance_profile_name
+    name = var.cluster_instance_profile_name
   }
 
   vpc_security_group_ids = [var.data_plane_sg_id]

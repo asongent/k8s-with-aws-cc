@@ -35,38 +35,44 @@ module "security_groups" {
 }
 
 module "iam" {
-  source                = "../../modules/iam"
-  role_name             = var.role_name
-  policy_name           = var.policy_name
-  s3_bucket_name        = var.s3_bucket_name
-  env_name              = var.env_name
-  instance_profile_name = var.instance_profile_name
+  source                             = "../../modules/iam"
+  cluster_role_name                  = var.cluster_role_name
+  cluster_policy_name                = var.cluster_policy_name
+  cluster_instance_profile_name      = var.cluster_instance_profile_name
+  work_station_role_name             = var.work_station_role_name
+  work_station_instance_profile_name = var.work_station_instance_profile_name
+  s3_bucket_name                     = var.s3_bucket_name
+  env_name                           = var.env_name
 }
 
 module "servers" {
-  source                      = "../../modules/servers"
-  env_name                    = var.env_name
-  s3_bucket_name              = module.s3_bucket.k8s_bootstrap_bucket_id # Must match actual bucket name with account ID
-  workstation_instance_type   = var.workstation_instance_type
-  control_plane_instance_type = var.control_plane_instance_type
-  data_plan_instance_type     = var.data_plan_instance_type
-  control_plane_count         = var.control_plane_count
-  min_worker_count            = var.min_worker_count
-  max_worker_count            = var.max_worker_count
-  desired_capacity            = var.desired_capacity
-  control_plane_endpoint      = var.control_plane_count > 1 ? "${aws_lb.k8s_api[0].dns_name}:6443" : ""
-  key_pair                    = var.key_pair
-  service_subnet              = var.service_subnet
-  pod_subnet                  = var.pod_subnet
-  calico_version              = var.calico_version
-  k8s_version                 = var.k8s_version
-  k8s_repo_version            = var.k8s_repo_version
-  workstation_subnet_id       = module.subnets.workstation_subnet_id
-  control_plane_subnet_id     = module.subnets.control_plane_subnet_id
-  data_plane_subnet_id        = module.subnets.data_plane_subnet_id
-  workstation_sg_id           = module.security_groups.workstation_sg_id
-  control_plane_sg_id         = module.security_groups.control_plane_sg_id
-  data_plane_sg_id            = module.security_groups.data_plane_sg_id
-  instance_profile_name       = module.iam.instance_profile_name
-  depends_on                  = [module.iam, module.subnets, module.security_groups, module.s3_bucket]
+  source                             = "../../modules/servers"
+  env_name                           = var.env_name
+  s3_bucket_name                     = module.s3_bucket.k8s_bootstrap_bucket_id # Must match actual bucket name with account ID
+  workstation_instance_type          = var.workstation_instance_type
+  control_plane_instance_type        = var.control_plane_instance_type
+  data_plan_instance_type            = var.data_plan_instance_type
+  control_plane_count                = var.control_plane_count
+  min_worker_count                   = var.min_worker_count
+  max_worker_count                   = var.max_worker_count
+  desired_capacity                   = var.desired_capacity
+  control_plane_endpoint             = var.control_plane_count > 1 ? "${aws_lb.k8s_api[0].dns_name}:6443" : ""
+  key_pair                           = var.key_pair
+  service_subnet                     = var.service_subnet
+  pod_subnet                         = var.pod_subnet
+  calico_version                     = var.calico_version
+  k8s_version                        = var.k8s_version
+  k8s_repo_version                   = var.k8s_repo_version
+  workstation_subnet_id              = module.subnets.workstation_subnet_id
+  control_plane_subnet_id            = module.subnets.control_plane_subnet_id
+  data_plane_subnet_id               = module.subnets.data_plane_subnet_id
+  workstation_sg_id                  = module.security_groups.workstation_sg_id
+  control_plane_sg_id                = module.security_groups.control_plane_sg_id
+  data_plane_sg_id                   = module.security_groups.data_plane_sg_id
+  cluster_instance_profile_name      = var.cluster_instance_profile_name
+  cluster_role_name                  = var.cluster_role_name
+  cluster_policy_name                = var.cluster_policy_name
+  work_station_role_name             = var.work_station_role_name
+  work_station_instance_profile_name = var.work_station_instance_profile_name
+  depends_on                         = [module.iam, module.subnets, module.security_groups, module.s3_bucket]
 }

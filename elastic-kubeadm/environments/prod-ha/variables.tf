@@ -29,9 +29,11 @@ variable "data_plan_instance_type" {}
 # }
 
 
-variable "role_name" {}
-variable "policy_name" {}
-variable "instance_profile_name" {}
+variable "cluster_instance_profile_name" {}
+variable "work_station_instance_profile_name" {}
+variable "work_station_role_name" {}
+variable "cluster_role_name" {}
+variable "cluster_policy_name" {}
 
 variable "control_plane_count" {
   description = "Number of Kubernetes control plane nodes (use 1 for dev, 3 for HA)"

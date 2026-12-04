@@ -17,19 +17,23 @@ workstation_subnet_name   = "workstion-dev"
 
 workstation_instance_type   = "t3.medium"
 control_plane_instance_type = "t3.medium"
-data_plan_instance_type     = "t3.xlarge"
+data_plan_instance_type     = "m6i.xlarge"
 
-role_name             = "service-dev-role"
-policy_name           = "service-dev-policy"
-instance_profile_name = "service-role-dev"
-control_plane_count   = "2"
+cluster_role_name                  = "service-dev-role"
+cluster_policy_name                = "service-dev-policy"
+cluster_instance_profile_name      = "service-role-dev"
+work_station_role_name             = "workstation-dev-role"
+work_station_instance_profile_name = "workstation-dev-profile"
+
+
+control_plane_count = "2"
 
 service_subnet   = "10.96.0.0/12"
 pod_subnet       = "10.244.0.0/16"
 calico_version   = "v3.33.1"
 k8s_version      = "v1.36.4"
 k8s_repo_version = "v1.36"
-min_worker_count = 1
+min_worker_count = 1 
 max_worker_count = 10
 desired_capacity = 1
 env_name         = "prod-ha"

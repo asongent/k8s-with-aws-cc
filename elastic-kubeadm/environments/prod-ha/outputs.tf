@@ -31,7 +31,7 @@ output "security_group_ids" {
 # IAM Output
 output "instance_profile_name" {
   description = "The name/ID of the IAM Instance Profile"
-  value       = module.iam.instance_profile_name
+  value       = module.iam.cluster_instance_profile_name
 }
 
 # Server Outputs (IP Addresses)

@@ -3,8 +3,8 @@ data "aws_iam_policy" "ebs_csi_driver" {
 }
 
 ## Policies
-resource "aws_iam_policy" "services_policy" {
-  name        = var.policy_name
+resource "aws_iam_policy" "cluster_services_policy" {
+  name        = var.cluster_policy_name
   description = "Permissions for EBS, ELB, Target Groups, and S3 access"
 
   policy = jsonencode({
@@ -29,9 +29,9 @@ resource "aws_iam_policy" "services_policy" {
   })
 }
 
-## Roles
-resource "aws_iam_role" "services_role" {
-  name = var.role_name
+## Roles for server profiles
+resource "aws_iam_role" "cluster_services_role" {
+  name = var.cluster_role_name
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
@@ -44,25 +44,26 @@ resource "aws_iam_role" "services_role" {
 
 ## Policies Attachments
 resource "aws_iam_role_policy_attachment" "ebs_csi_driver" {
-  role       = aws_iam_role.services_role.name
+  role       = aws_iam_role.cluster_services_role.name
   policy_arn = data.aws_iam_policy.ebs_csi_driver.arn
 }
 
 resource "aws_iam_role_policy_attachment" "attach_custom" {
-  role       = aws_iam_role.services_role.name
-  policy_arn = aws_iam_policy.services_policy.arn
+  role       = aws_iam_role.cluster_services_role.name
+  policy_arn = aws_iam_policy.cluster_services_policy.arn
 }
 
-## Instance Profile
-resource "aws_iam_instance_profile" "profile" {
-  name = "services-role-profile"
-  role = aws_iam_role.services_role.name
+## Instance Profile for control plane and worker nodes
+resource "aws_iam_instance_profile" "cluster_instance_profile" {
+  name = var.cluster_instance_profile_name
+  role = aws_iam_role.cluster_services_role.name
 }
+
 
 
 resource "aws_iam_role_policy" "aws_ccm_policy" {
   name = "AWSCloudControllerManagerPolicy"
-  role = aws_iam_role.services_role.name
+  role = aws_iam_role.cluster_services_role.name
 
   policy = jsonencode({
     Version = "2012-10-17"
@@ -117,7 +118,7 @@ resource "aws_iam_role_policy" "aws_ccm_policy" {
 
 resource "aws_iam_role_policy" "k8s_bootstrap" {
   name = "${var.env_name}-k8s-bootstrap-policy"
-  role = aws_iam_role.services_role.name
+  role = aws_iam_role.cluster_services_role.name
 
   policy = jsonencode({
     Version = "2012-10-17"
@@ -152,14 +153,14 @@ resource "aws_iam_role_policy" "k8s_bootstrap" {
 
 ## SSM to access worker nodes without SSH
 resource "aws_iam_role_policy_attachment" "ssm_core" {
-  role       = aws_iam_role.services_role.name
+  role       = aws_iam_role.cluster_services_role.name
   policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
 }
 
 ## Cluster Auto Scaler
 resource "aws_iam_role_policy" "cluster_autoscaler" {
   name = "${var.env_name}-cluster-autoscaler-policy"
-  role = aws_iam_role.services_role.name # or your role resource name for service-dev-role
+  role = aws_iam_role.cluster_services_role.name 
 
   policy = jsonencode({
     Version = "2012-10-17"
@@ -193,4 +194,60 @@ resource "aws_iam_role_policy" "cluster_autoscaler" {
       }
     ]
   })
+}
+
+
+
+# Role for bastion host to access S3 bucket for k8s join artifacts
+resource "aws_iam_role" "workstation_role" {
+  name = var.work_station_role_name
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Action    = "sts:AssumeRole"
+      Effect    = "Allow"
+      Principal = { Service = "ec2.amazonaws.com" }
+    }]
+  })
+}
+
+resource "aws_iam_role_policy" "workstation_s3_access" {
+  name = "${var.env_name}-workstation-s3-access-policy"
+  role = aws_iam_role.workstation_role.name
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = [
+          # "s3:PutObject",
+          "s3:GetObject",
+          # "s3:DeleteObject"
+        ]
+        Resource = "arn:aws:s3:::${var.s3_bucket_name}/*"
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["s3:ListBucket"]
+        Resource = "arn:aws:s3:::${var.s3_bucket_name}"
+      },
+      {
+        Effect = "Allow"
+        Action = [
+          # "ssm:PutParameter",
+          "ssm:GetParameter",
+          # "ssm:DeleteParameter"
+        ]
+        Resource = "arn:aws:ssm:*:*:parameter/k8s/*"
+      }
+    ]
+  })
+}
+
+
+# Instance Profile for Workstation
+resource "aws_iam_instance_profile" "workstation_instance_profile" {
+  name = var.work_station_instance_profile_name
+  role = aws_iam_role.workstation_role.name
 }
