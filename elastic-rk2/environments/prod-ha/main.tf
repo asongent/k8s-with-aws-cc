@@ -62,7 +62,6 @@ module "servers" {
   pod_subnet                  = var.pod_subnet
   calico_version              = var.calico_version
   k8s_version                 = var.k8s_version
-  #k8s_repo_version                   = var.k8s_repo_version
   workstation_subnet_id              = module.subnets.workstation_subnet_id
   control_plane_subnet_id            = module.subnets.control_plane_subnet_id
   data_plane_subnet_id               = module.subnets.data_plane_subnet_id

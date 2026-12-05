@@ -32,7 +32,7 @@ service_subnet = "10.96.0.0/12"
 pod_subnet     = "10.244.0.0/16"
 calico_version = "v3.33.1"
 k8s_version    = "v1.36.7+rke2r1"
-#k8s_repo_version = "v1.36"
+
 min_worker_count = 1
 max_worker_count = 10
 desired_capacity = 2

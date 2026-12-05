@@ -1,5 +1,6 @@
-### Self-hosted Kubernetes cluster on AWS With Cloud Controller Manager (CCM) Integration
-This project provides two different approaches for setting up a self-hosted Kubernetes cluster on AWS with AWS Cloud Controller Manager (CCM)
+### Self-hosted Kubernetes Cluster on AWS with Cloud Controller Manager (CCM) Integration
+
+This project provides two approaches for setting up a self-hosted Kubernetes cluster on AWS integrated with the AWS Cloud Controller Manager (CCM): one bootstrapped with [**kubeadm**](https://kubernetes.io/docs/reference/setup-tools/kubeadm/) and another using the [**Rancher Kubernetes Engine (RKE2)**](https://docs.rke2.io/) distribution.
 
 #### Use Cases
 * **Regulated, Air-Gapped, or Sovereignty-Bound Deployments:** Workloads in AWS GovCloud, isolated VPCs, or strict compliance environments requiring full ownership of `etcd` encryption, certificate rotation, OS hardening, and audit pipelines without relying on a black-box managed control plane.

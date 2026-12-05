@@ -1,6 +1,7 @@
 
-## Security Groups
 
+
+## Security Groups
 # 1. Workstation SG
 resource "aws_security_group" "workstation" {
   name        = var.workstation_sg_name

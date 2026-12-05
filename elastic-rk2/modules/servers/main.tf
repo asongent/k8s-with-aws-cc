@@ -52,7 +52,6 @@ locals {
       env_name               = var.env_name
       s3_bucket_name         = var.s3_bucket_name
       control_plane_endpoint = var.control_plane_endpoint
-      #k8s_repo_version       = var.k8s_repo_version
       k8s_version            = var.k8s_version
       pod_subnet             = var.pod_subnet
       service_subnet         = var.service_subnet
@@ -65,15 +64,15 @@ resource "aws_instance" "control_plane" {
   count                       = var.control_plane_count
   ami                         = data.aws_ami.ubuntu_2404.id
   instance_type               = var.control_plane_instance_type
-  key_name                    = var.key_pair
+  #key_name                    = var.key_pair
   subnet_id                   = var.control_plane_subnet_id
   vpc_security_group_ids      = [var.control_plane_sg_id]
   associate_public_ip_address = false
   iam_instance_profile        = var.cluster_instance_profile_name
 
   root_block_device {
-    volume_size           = var.volume_control_plane_size       # e.g., 200
-    volume_type           = var.volume_control_plane_type       # e.g., "gp3"
+    volume_size           = var.volume_control_plane_size       
+    volume_type           = var.volume_control_plane_type      
     iops                  = var.volume_control_plane_iops
     throughput            = var.volume_control_plane_throughput
     delete_on_termination = true

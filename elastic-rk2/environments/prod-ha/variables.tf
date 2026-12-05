@@ -40,7 +40,6 @@ variable "data_plane_count" {
 }
 
 variable "availability_zone" {}
-#variable "k8s_repo_version" {}
 variable "k8s_version" {}
 variable "pod_subnet" {}
 variable "service_subnet" {}
