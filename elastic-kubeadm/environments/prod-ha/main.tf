@@ -75,4 +75,12 @@ module "servers" {
   work_station_role_name             = var.work_station_role_name
   work_station_instance_profile_name = var.work_station_instance_profile_name
   depends_on                         = [module.iam, module.subnets, module.security_groups, module.s3_bucket]
+  volume_worker_size                 = var.volume_worker_size
+  volume_worker_type                 = var.volume_worker_type
+  volume_worker_iops                 = var.volume_worker_iops
+  volume_worker_throughput           = var.volume_worker_throughput
+  volume_control_plane_size          = var.volume_control_plane_size
+  volume_control_plane_type          = var.volume_control_plane_type
+  volume_control_plane_iops          = var.volume_control_plane_iops
+  volume_control_plane_throughput    = var.volume_control_plane_throughput
 }

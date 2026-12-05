@@ -23,7 +23,15 @@ resource "aws_instance" "workstation" {
     s3_bucket_name = var.s3_bucket_name
     env_name       = var.env_name
   })
-
+  
+  root_block_device {
+    volume_size           = "80"    
+    volume_type           = "gp3"     
+    iops                  = "3000"
+    throughput            = "125"
+    delete_on_termination = true
+    encrypted             = true
+  }
   user_data_replace_on_change = true
 
   tags = {
@@ -61,7 +69,15 @@ resource "aws_instance" "control_plane" {
   vpc_security_group_ids      = [var.control_plane_sg_id]
   associate_public_ip_address = false
   iam_instance_profile        = var.cluster_instance_profile_name
-  
+
+  root_block_device {
+    volume_size           = var.volume_control_plane_size       # e.g., 200
+    volume_type           = var.volume_control_plane_type       # e.g., "gp3"
+    iops                  = var.volume_control_plane_iops
+    throughput            = var.volume_control_plane_throughput
+    delete_on_termination = true
+    encrypted             = true
+  }
 
   metadata_options {
     http_endpoint               = "enabled"
@@ -103,7 +119,17 @@ resource "aws_launch_template" "workers" {
     http_tokens                 = "required"
     http_put_response_hop_limit = 2
   }
-
+  block_device_mappings {
+    device_name = "/dev/sda1"
+    ebs {
+      volume_size           = var.volume_worker_size
+      volume_type           = var.volume_worker_type
+      iops                  = var.volume_worker_iops
+      throughput            = var.volume_worker_throughput
+      delete_on_termination = true
+      encrypted             = true
+    }
+  }
   user_data = base64encode(templatefile("${path.module}/scripts/worker-userdata.sh.tftpl", {
     env_name         = var.env_name
     s3_bucket_name   = var.s3_bucket_name

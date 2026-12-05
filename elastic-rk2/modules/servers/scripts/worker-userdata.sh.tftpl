@@ -1,0 +1,159 @@
+#!/bin/bash
+set -Eeuo pipefail
+
+exec > >(tee -a /var/log/k8s-worker-bootstrap.log) 2>&1
+
+cleanup_on_exit() {
+  rm -f "$${LOCAL_JOIN:-}"
+}
+
+trap 'rc=$?; echo "ERROR: Worker bootstrap failed (exit=$rc) at line $LINENO: $BASH_COMMAND"; exit "$rc"' ERR
+trap cleanup_on_exit EXIT
+
+export DEBIAN_FRONTEND=noninteractive
+umask 077
+
+AWSCLI_URL="https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip"
+RKE2_INSTALL_URL="https://get.rke2.io"
+
+K8S_VERSION="${k8s_version}"
+S3_JOIN_S3="s3://${s3_bucket_name}/${env_name}/rke2-join.env"
+RKE2_CONFIG_DIR="/etc/rancher/rke2"
+RKE2_BIN_DIR="/var/lib/rancher/rke2/bin"
+
+IMDS_URL="http://169.254.169.254"
+TOKEN=$(curl -fsS -X PUT \
+  "$${IMDS_URL}/latest/api/token" \
+  -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
+
+INSTANCE_ID=$(curl -fsS \
+  -H "X-aws-ec2-metadata-token: $TOKEN" \
+  "$${IMDS_URL}/latest/meta-data/instance-id")
+
+AZ=$(curl -fsS \
+  -H "X-aws-ec2-metadata-token: $TOKEN" \
+  "$${IMDS_URL}/latest/meta-data/placement/availability-zone")
+
+PRIVATE_IP=$(hostname -I | awk '{print $1}')
+NODE_NAME="worker-$${INSTANCE_ID}"
+
+if [ -z "$PRIVATE_IP" ]; then
+  echo "ERROR: Unable to determine private IP"
+  exit 1
+fi
+
+hostnamectl set-hostname "$NODE_NAME"
+
+swapoff -a
+sed -i '/\sswap\s/ s/^/#/' /etc/fstab
+
+cat <<EOF > /etc/modules-load.d/k8s.conf
+overlay
+br_netfilter
+EOF
+
+modprobe overlay
+modprobe br_netfilter
+
+cat <<EOF > /etc/sysctl.d/k8s.conf
+net.bridge.bridge-nf-call-iptables = 1
+net.bridge.bridge-nf-call-ip6tables = 1
+net.ipv4.ip_forward = 1
+EOF
+
+sysctl -w net.ipv4.ip_forward=1
+cat <<'EOF' | tee /etc/sysctl.d/99-kubernetes-cri.conf
+net.ipv4.ip_forward = 1
+EOF
+sysctl --system
+
+cat <<'EOF' > /etc/apt/apt.conf.d/99force-ipv4
+Acquire::ForceIPv4 "true";
+Acquire::Retries "5";
+Acquire::http::Timeout "15";
+Acquire::https::Timeout "15";
+EOF
+
+for attempt in 1 2 3 4 5 6 7; do
+  if apt-get update -y && apt-get install -y \
+    apt-transport-https \
+    ca-certificates \
+    curl \
+    gpg \
+    jq \
+    unzip; then
+    break
+  fi
+  echo "Initial apt-get failed on attempt $${attempt} (NAT GW may still be warming up), retrying in 15s..."
+  sleep 30
+done
+
+rm -f /tmp/awscliv2.zip
+rm -rf /tmp/aws
+curl --retry 5 --retry-all-errors -fsSL "$${AWSCLI_URL}" -o /tmp/awscliv2.zip
+unzip -q /tmp/awscliv2.zip -d /tmp
+/tmp/aws/install --update
+chmod -R a+rX /usr/local/aws-cli
+rm -rf /tmp/aws /tmp/awscliv2.zip
+
+# Install RKE2 agent binary/service
+curl -sfL --retry 5 --retry-all-errors "$${RKE2_INSTALL_URL}" -o /tmp/install-rke2.sh
+chmod 0755 /tmp/install-rke2.sh
+
+RKE2_ARGS=(INSTALL_RKE2_TYPE="agent")
+if [ -n "$K8S_VERSION" ]; then
+  if [[ "$K8S_VERSION" == *"+rke2"* ]]; then
+    RKE2_ARGS+=(INSTALL_RKE2_VERSION="$K8S_VERSION")
+  else
+    RKE2_ARGS+=(INSTALL_RKE2_CHANNEL="$K8S_VERSION")
+  fi
+fi
+
+env "$${RKE2_ARGS[@]}" /tmp/install-rke2.sh
+rm -f /tmp/install-rke2.sh
+
+# Expose crictl and ctr in PATH for node debugging
+if [ -x "$${RKE2_BIN_DIR}/crictl" ] && [ ! -e /usr/local/bin/crictl ]; then
+  ln -sf "$${RKE2_BIN_DIR}/crictl" /usr/local/bin/crictl
+fi
+
+LOCAL_JOIN="/tmp/rke2-join.env"
+
+until aws s3 cp "$${S3_JOIN_S3}" "$${LOCAL_JOIN}" --only-show-errors 2>/dev/null; do
+  echo "Master has not uploaded RKE2 join information yet ($${S3_JOIN_S3})."
+  sleep 15
+done
+
+chmod 600 "$${LOCAL_JOIN}"
+# shellcheck disable=SC1090
+source "$${LOCAL_JOIN}"
+rm -f "$${LOCAL_JOIN}"
+
+: "$${RKE2_TOKEN:?Missing RKE2_TOKEN}"
+: "$${RKE2_JOIN_URL:?Missing RKE2_JOIN_URL}"
+
+mkdir -p "$RKE2_CONFIG_DIR"
+
+cat <<EOF > "$${RKE2_CONFIG_DIR}/config.yaml"
+server: "$RKE2_JOIN_URL"
+token: "$RKE2_TOKEN"
+node-name: "$NODE_NAME"
+node-ip: "$PRIVATE_IP"
+cloud-provider-name: external
+kubelet-arg:
+  - "provider-id=aws:///$${AZ}/$${INSTANCE_ID}"
+  - "node-ip=$${PRIVATE_IP}"
+EOF
+
+chmod 0600 "$${RKE2_CONFIG_DIR}/config.yaml"
+
+systemctl enable rke2-agent.service
+systemctl start rke2-agent.service
+
+echo "=================================================="
+echo "RKE2 worker agent started"
+echo "Node: $NODE_NAME"
+echo "Instance: $INSTANCE_ID"
+echo "Private IP: $PRIVATE_IP"
+echo "Server URL: $RKE2_JOIN_URL"
+echo "=================================================="

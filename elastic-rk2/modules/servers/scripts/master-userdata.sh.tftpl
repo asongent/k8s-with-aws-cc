@@ -1,0 +1,323 @@
+#!/bin/bash
+set -Eeuo pipefail
+
+# Log bootstrap output to file and console
+exec > >(tee -a /var/log/k8s-bootstrap.log) 2>&1
+
+# Clean up temporary files on script exit
+cleanup_on_exit() {
+  rm -f "$${TMP_KUBECONFIG:-}" "$${TMP_JOIN_FILE:-}"
+}
+# Trap errors with line number and exit code
+trap 'rc=$?; echo "ERROR: Bootstrap failed at line $LINENO (exit $rc): $BASH_COMMAND"; exit "$rc"' ERR
+trap cleanup_on_exit EXIT
+
+# Set non-interactive apt mode and restrictive default umask
+export DEBIAN_FRONTEND=noninteractive
+umask 077
+
+#Define download URLs and cluster/S3 parameters
+AWSCLI_URL="https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip"
+RKE2_INSTALL_URL="https://get.rke2.io"
+HELM_SCRIPT_URL="https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3"
+
+NODE_NAME="${node_name}"
+NODE_INDEX="${node_index}"
+K8S_VERSION="${k8s_version}"
+POD_SUBNET="${pod_subnet}"
+SERVICE_SUBNET="${service_subnet}"
+CONTROL_PLANE_ENDPOINT="${control_plane_endpoint}"
+S3_JOIN_S3="s3://${s3_bucket_name}/${env_name}/rke2-join.env"
+ADMIN_KUBECONFIG_S3="s3://${s3_bucket_name}/${env_name}/config.yaml"
+
+RKE2_CONFIG_DIR="/etc/rancher/rke2"
+RKE2_KUBECONFIG="$${RKE2_CONFIG_DIR}/rke2.yaml"
+RKE2_BIN_DIR="/var/lib/rancher/rke2/bin"
+
+IMDS_URL="http://169.254.169.254"
+TOKEN=$(curl -fsS -X PUT "$${IMDS_URL}/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
+INSTANCE_ID=$(curl -fsS -H "X-aws-ec2-metadata-token: $TOKEN" "$${IMDS_URL}/latest/meta-data/instance-id")
+AZ=$(curl -fsS -H "X-aws-ec2-metadata-token: $TOKEN" "$${IMDS_URL}/latest/meta-data/placement/availability-zone")
+AWS_REGION=$(curl -fsS -H "X-aws-ec2-metadata-token: $TOKEN" "$${IMDS_URL}/latest/meta-data/placement/region")
+PRIVATE_IP=$(hostname -I | awk '{print $1}')
+
+#Query EC2 IMDSv2 for instance metadata and local private I
+if [ -z "$PRIVATE_IP" ]; then
+  echo "ERROR: Could not determine private IP"
+  exit 1
+fi
+#Set system hostname and log node identity
+hostnamectl set-hostname "$NODE_NAME"
+echo "Node: $NODE_NAME | Instance: $INSTANCE_ID | IP: $PRIVATE_IP | AZ: $AZ | Region: $AWS_REGION"
+
+#  Normalize control-plane endpoint and validate NODE_INDEX rule. Strip leading "https://" if passed in control_plane_endpoint, keep host or host:port
+CP_HOST_PORT="$${CONTROL_PLANE_ENDPOINT#https://}"
+CP_HOST_PORT="$${CP_HOST_PORT%/}"
+
+if [ "$NODE_INDEX" -eq 0 ]; then
+  if [ -z "$CP_HOST_PORT" ]; then
+    CP_HOST_PORT="$${PRIVATE_IP}:9345"
+    echo "WARNING: No external control-plane endpoint set; using $CP_HOST_PORT"
+  fi
+elif [ -z "$CP_HOST_PORT" ]; then
+  echo "ERROR: Additional RKE2 server nodes require CONTROL_PLANE_ENDPOINT."
+  exit 1
+fi
+
+# Extract hostname/IP (without port) for TLS SANs
+CP_SAN_HOST="$${CP_HOST_PORT%%:*}"
+
+swapoff -a
+sed -i '/\sswap\s/ s/^/#/' /etc/fstab
+
+cat <<EOF > /etc/modules-load.d/k8s.conf
+overlay
+br_netfilter
+EOF
+modprobe overlay
+modprobe br_netfilter
+
+sysctl -w net.ipv4.ip_forward=1
+cat <<'EOF' | tee /etc/sysctl.d/99-kubernetes-cri.conf
+net.ipv4.ip_forward = 1
+EOF
+sysctl --system
+
+cat <<'EOF' > /etc/apt/apt.conf.d/99force-ipv4
+Acquire::ForceIPv4 "true";
+Acquire::Retries "5";
+Acquire::http::Timeout "15";
+Acquire::https::Timeout "15";
+EOF
+
+for attempt in 1 2 3 4 5 6 7; do
+  if apt-get update -y && apt-get install -y ca-certificates curl jq unzip; then
+    break
+  fi
+  echo "Initial apt-get failed on attempt $${attempt} (NAT GW may still be warming up), retrying in 15s..."
+  sleep 30
+done
+
+curl -fL --retry 5 --retry-all-errors --retry-delay 3 "$${AWSCLI_URL}" -o /tmp/awscliv2.zip
+unzip -q /tmp/awscliv2.zip -d /tmp
+/tmp/aws/install --update
+chmod -R a+rX /usr/local/aws-cli
+aws --version
+rm -rf /tmp/awscliv2.zip /tmp/aws
+
+# Install RKE2 server binary/service
+curl -sfL --retry 5 --retry-all-errors "$${RKE2_INSTALL_URL}" -o /tmp/install-rke2.sh
+chmod 0755 /tmp/install-rke2.sh
+
+RKE2_ARGS=(INSTALL_RKE2_TYPE="server")
+if [ -n "$K8S_VERSION" ]; then
+  # Supports values like "v1.31.4+rke2r1" or "v1.31.4"
+  if [[ "$K8S_VERSION" == *"+rke2"* ]]; then
+    RKE2_ARGS+=(INSTALL_RKE2_VERSION="$K8S_VERSION")
+  else
+    RKE2_ARGS+=(INSTALL_RKE2_CHANNEL="$K8S_VERSION")
+  fi
+fi
+
+env "$${RKE2_ARGS[@]}" /tmp/install-rke2.sh
+rm -f /tmp/install-rke2.sh
+
+mkdir -p "$RKE2_CONFIG_DIR"
+
+# Expose rke2 kubectl and crictl in PATH for interactive shells
+if [ -x "$${RKE2_BIN_DIR}/kubectl" ] && [ ! -e /usr/local/bin/kubectl ]; then
+  ln -sf "$${RKE2_BIN_DIR}/kubectl" /usr/local/bin/kubectl
+fi
+if [ -x "$${RKE2_BIN_DIR}/crictl" ] && [ ! -e /usr/local/bin/crictl ]; then
+  ln -sf "$${RKE2_BIN_DIR}/crictl" /usr/local/bin/crictl
+fi
+
+if [ "$NODE_INDEX" -eq 0 ]; then
+# Generate a high-entropy cluster join token on first server node
+RKE2_TOKEN=$(head -c 32 /dev/urandom | sha256sum | awk '{print $1}')
+
+cat <<EOF > "$${RKE2_CONFIG_DIR}/config.yaml"
+token: "$RKE2_TOKEN"
+node-name: "$NODE_NAME"
+node-ip: "$PRIVATE_IP"
+advertise-address: "$PRIVATE_IP"
+tls-san:
+  - "$PRIVATE_IP"
+  - "$CP_SAN_HOST"
+  - "$NODE_NAME"
+cluster-cidr: "$POD_SUBNET"
+service-cidr: "$SERVICE_SUBNET"
+cni: canal
+disable-cloud-controller: false
+cloud-provider-name: external
+kubelet-arg:
+  - "provider-id=aws:///$AZ/$INSTANCE_ID"
+  - "node-ip=$PRIVATE_IP"
+EOF
+  chmod 0600 "$${RKE2_CONFIG_DIR}/config.yaml"
+
+  systemctl enable rke2-server.service
+  systemctl start rke2-server.service
+
+  TMP_KUBECONFIG=$(mktemp)
+  chmod 0600 "$TMP_KUBECONFIG"
+  until [ -s "$RKE2_KUBECONFIG" ]; do
+    echo "Waiting for RKE2 kubeconfig at $RKE2_KUBECONFIG..."
+    sleep 5
+  done
+  cp "$RKE2_KUBECONFIG" "$TMP_KUBECONFIG"
+  sed -i "s|https://127.0.0.1:6443|https://$${PRIVATE_IP}:6443|g" "$TMP_KUBECONFIG"
+  export KUBECONFIG="$TMP_KUBECONFIG"
+
+  until "$${RKE2_BIN_DIR}/kubectl" --kubeconfig="$TMP_KUBECONFIG" get --raw=/healthz >/dev/null 2>&1; do
+    echo "Waiting for local RKE2 API server on $${PRIVATE_IP}:6443..."
+    sleep 5
+  done
+
+  # Install Helm
+  curl -fL --retry 5 --retry-all-errors "$${HELM_SCRIPT_URL}" -o /tmp/get-helm-3.sh
+  chmod 0755 /tmp/get-helm-3.sh
+  /tmp/get-helm-3.sh
+  chmod 0755 /usr/local/bin/helm
+  rm -f /tmp/get-helm-3.sh
+
+  # Install AWS Cloud Controller Manager (out-of-tree)
+  CCM_REPO="https://kubernetes.github.io/cloud-provider-aws"
+  CSI_REPO="https://kubernetes-sigs.github.io/aws-ebs-csi-driver"
+  helm repo add aws-cloud-controller-manager "$${CCM_REPO}"
+  helm repo add aws-ebs-csi-driver "$${CSI_REPO}"
+  helm repo update
+
+  # Install AWS Cloud Controller Manager with nodeSelector to run on control-plane nodes only
+  helm upgrade --install aws-cloud-controller-manager aws-cloud-controller-manager/aws-cloud-controller-manager \
+    --kubeconfig "$TMP_KUBECONFIG" \
+    --namespace kube-system \
+    --set-json 'nodeSelector={"node-role.kubernetes.io/control-plane":"true"}' \
+    --set-json 'args=["--v=2","--cloud-provider=aws","--configure-cloud-routes=false"]' \
+    --set-json "env=[{\"name\":\"KUBERNETES_SERVICE_HOST\",\"value\":\"$${PRIVATE_IP}\"},{\"name\":\"KUBERNETES_SERVICE_PORT\",\"value\":\"6443\"}]"
+
+  "$${RKE2_BIN_DIR}/kubectl" --kubeconfig="$TMP_KUBECONFIG" patch daemonset aws-cloud-controller-manager -n kube-system --type='json' \
+    -p='[{"op":"add","path":"/spec/template/spec/hostNetwork","value":true},{"op":"add","path":"/spec/template/spec/dnsConfig","value":{"nameservers":["8.8.8.8","1.1.1.1"]}}]'
+
+  # Install AWS EBS CSI Driver and default gp3 StorageClass
+  helm upgrade --install aws-ebs-csi-driver aws-ebs-csi-driver/aws-ebs-csi-driver \
+    --kubeconfig "$TMP_KUBECONFIG" \
+    --namespace kube-system
+
+  cat <<EOF | "$${RKE2_BIN_DIR}/kubectl" --kubeconfig="$TMP_KUBECONFIG" apply -f -
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: ebs-sc
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "true"
+provisioner: ebs.csi.aws.com
+volumeBindingMode: WaitForFirstConsumer
+parameters:
+  type: gp3
+reclaimPolicy: Delete
+allowVolumeExpansion: true
+EOF
+
+  # Publish RKE2 join token and server endpoint to S3 for additional servers and workers
+  cat <<INNER_EOF > /usr/local/bin/refresh-rke2-s3.sh
+#!/bin/bash
+set -Eeuo pipefail
+S3_JOIN_S3="s3://${s3_bucket_name}/${env_name}/rke2-join.env"
+TOKEN_FILE="/var/lib/rancher/rke2/server/node-token"
+if [ ! -s "\$TOKEN_FILE" ]; then
+  echo "ERROR: RKE2 node-token not found at \$TOKEN_FILE"
+  exit 1
+fi
+RKE2_TOKEN=\$(cat "\$TOKEN_FILE")
+TMP_FILE=\$(mktemp)
+trap 'rm -f "\$TMP_FILE"' EXIT
+cat <<ENV_EOF > "\$TMP_FILE"
+RKE2_TOKEN="\$RKE2_TOKEN"
+RKE2_JOIN_URL="https://$${PRIVATE_IP}:9345"
+ENV_EOF
+aws s3 cp "\$TMP_FILE" "\$S3_JOIN_S3" --sse AES256 --only-show-errors
+INNER_EOF
+
+  chmod 700 /usr/local/bin/refresh-rke2-s3.sh
+  /usr/local/bin/refresh-rke2-s3.sh
+  echo "*/30 * * * * root /usr/local/bin/refresh-rke2-s3.sh" > /etc/cron.d/rke2-s3-refresh
+  chmod 0644 /etc/cron.d/rke2-s3-refresh
+  systemctl enable cron
+  systemctl restart cron
+fi
+
+if [ "$${NODE_INDEX:-0}" -ne 0 ]; then
+  LOCAL_JOIN="/tmp/rke2-join.env"
+  until aws s3 cp "$S3_JOIN_S3" "$LOCAL_JOIN" --only-show-errors; do
+    echo "Waiting for RKE2 join credentials in S3 at $S3_JOIN_S3..."
+    sleep 15
+  done
+  chmod 600 "$LOCAL_JOIN"
+  # shellcheck disable=SC1090
+  source "$LOCAL_JOIN"
+  : "$${RKE2_TOKEN:?Missing RKE2_TOKEN}"
+  : "$${RKE2_JOIN_URL:?Missing RKE2_JOIN_URL}"
+
+cat <<EOF > "$${RKE2_CONFIG_DIR}/config.yaml"
+server: "$RKE2_JOIN_URL"
+token: "$RKE2_TOKEN"
+node-name: "$NODE_NAME"
+node-ip: "$PRIVATE_IP"
+advertise-address: "$PRIVATE_IP"
+tls-san:
+  - "$PRIVATE_IP"
+  - "$CP_SAN_HOST"
+  - "$NODE_NAME"
+cluster-cidr: "$POD_SUBNET"
+service-cidr: "$SERVICE_SUBNET"
+cni: canal
+disable-cloud-controller: false
+cloud-provider-name: external
+kubelet-arg:
+  - "provider-id=aws:///$AZ/$INSTANCE_ID"
+  - "node-ip=$PRIVATE_IP"
+EOF
+  chmod 0600 "$${RKE2_CONFIG_DIR}/config.yaml"
+  rm -f "$LOCAL_JOIN"
+
+  systemctl stop rke2-agent.service 2>/dev/null || true
+  systemctl disable rke2-agent.service 2>/dev/null || true
+
+  systemctl enable rke2-server.service
+  systemctl start rke2-server.service
+
+  until [ -s "$RKE2_KUBECONFIG" ]; do
+    echo "Waiting for local RKE2 kubeconfig at $RKE2_KUBECONFIG..."
+    sleep 5
+  done
+fi
+
+# Configure /home/ubuntu/.kube/config and publish endpoint-updated kubeconfig to S3
+if [ -s "$RKE2_KUBECONFIG" ]; then
+  mkdir -p /home/ubuntu/.kube
+  cp "$RKE2_KUBECONFIG" /home/ubuntu/.kube/config
+
+  # Point client kubeconfig to the control plane endpoint (NLB / API endpoint)
+  if [[ "$CP_HOST_PORT" == *":"* ]]; then
+    API_SERVER_URL="https://$${CP_HOST_PORT}"
+  else
+    API_SERVER_URL="https://$${CP_HOST_PORT}:6443"
+  fi
+
+  "$${RKE2_BIN_DIR}/kubectl" --kubeconfig=/home/ubuntu/.kube/config config set-cluster default --server="$API_SERVER_URL"
+  chown -R ubuntu:ubuntu /home/ubuntu/.kube
+  chmod 0600 /home/ubuntu/.kube/config
+
+  aws s3 cp /home/ubuntu/.kube/config "$${ADMIN_KUBECONFIG_S3}" --sse AES256 --only-show-errors
+fi
+
+echo "=================================================="
+echo "RKE2 master bootstrap completed"
+echo "Node: $NODE_NAME"
+echo "Instance: $INSTANCE_ID"
+echo "Private IP: $PRIVATE_IP"
+echo "Control-plane endpoint: $CP_HOST_PORT"
+echo "S3 join config: $S3_JOIN_S3"
+echo "S3 kubeconfig: $ADMIN_KUBECONFIG_S3"
+echo "=================================================="

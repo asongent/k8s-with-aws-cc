@@ -41,3 +41,13 @@ variable "work_station_instance_profile_name" {}
 variable "work_station_role_name" {}
 variable "cluster_role_name" {}
 variable "cluster_policy_name" {}
+
+variable "volume_worker_size" {}
+variable "volume_worker_type" {}
+variable "volume_worker_iops" {}
+variable "volume_worker_throughput" {}
+
+variable "volume_control_plane_size" {}
+variable "volume_control_plane_type" {}
+variable "volume_control_plane_iops" {}
+variable "volume_control_plane_throughput" {}

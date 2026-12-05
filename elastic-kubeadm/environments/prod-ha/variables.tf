@@ -57,3 +57,14 @@ variable "max_worker_count" {}
 variable "env_name" {}
 variable "s3_bucket_name" {}
 variable "desired_capacity" {}
+
+
+variable "volume_worker_size" {}
+variable "volume_worker_type" {}
+variable "volume_worker_iops" {}
+variable "volume_worker_throughput" {}
+
+variable "volume_control_plane_size" {}
+variable "volume_control_plane_type" {}
+variable "volume_control_plane_iops" {}
+variable "volume_control_plane_throughput" {}

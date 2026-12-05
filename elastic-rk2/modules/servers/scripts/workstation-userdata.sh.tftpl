@@ -1,0 +1,52 @@
+#!/bin/bash
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+
+HELM_SCRIPT_URL="https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3"
+AWSCLI_URL="https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip"
+S3_BUCKET_NAME="${s3_bucket_name}"
+ENV_NAME="${env_name}"
+KUBECONFIG_S3_URI="s3://$${S3_BUCKET_NAME}/$${ENV_NAME}/config.yaml"
+
+# 1. Base packages, Ansible, and kubectl
+apt-get update -y
+add-apt-repository -y universe
+apt-get update -y
+apt-get install -y ansible-core software-properties-common unzip curl ca-certificates kubecolor
+snap install kubectl --classic
+
+# 2. Configure alias k=kubecolor and completion for ubuntu and root
+for USER_HOME in /home/ubuntu /root; do
+  if [ -d "$USER_HOME" ]; then
+    grep -qxF 'alias k=kubecolor' "$USER_HOME/.bashrc" || echo 'alias k=kubecolor' >> "$USER_HOME/.bashrc"
+    grep -qxF 'complete -o default -F __start_kubectl k' "$USER_HOME/.bashrc" || echo 'complete -o default -F __start_kubectl k' >> "$USER_HOME/.bashrc"
+    chown "$(stat -c '%U:%G' "$USER_HOME")" "$USER_HOME/.bashrc"
+  fi
+done
+
+# 3. Install Helm
+curl -fL --retry 5 --retry-all-errors "$HELM_SCRIPT_URL" -o /tmp/get-helm-3.sh
+chmod 0755 /tmp/get-helm-3.sh
+/tmp/get-helm-3.sh
+chmod 0755 /usr/local/bin/helm
+rm -f /tmp/get-helm-3.sh
+
+# 4. Install AWS CLI v2
+curl -fL --retry 5 --retry-all-errors --retry-delay 3 "$AWSCLI_URL" -o /tmp/awscliv2.zip
+unzip -q /tmp/awscliv2.zip -d /tmp
+/tmp/aws/install --update
+chmod -R a+rX /usr/local/aws-cli
+rm -rf /tmp/awscliv2.zip /tmp/aws
+
+# 5. Wait for kubeconfig in S3 and install for ubuntu and root
+mkdir -p /root/.kube /home/ubuntu/.kube
+until aws s3 cp "$KUBECONFIG_S3_URI" /root/.kube/config; do
+  echo "Waiting for kubeconfig at $KUBECONFIG_S3_URI..."
+  sleep 5
+done
+apt-get update -y
+cp /root/.kube/config /home/ubuntu/.kube/config
+chmod 600 /root/.kube/config /home/ubuntu/.kube/config
+chown -R ubuntu:ubuntu /home/ubuntu/.kube
+apt-get full-upgrade -y
+echo "Done."
